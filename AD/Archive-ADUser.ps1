@@ -92,8 +92,10 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'ByOU')]
     [string]$SourceOU,
 
+    # No validation attribute here: it would stay on the unbound (empty) $Identity in ByOU mode
+    # and break Import-PSSession, whose Exchange proxies use a parameter named Identity.
+    # Mandatory already rejects an empty string.
     [Parameter(Mandatory, ParameterSetName = 'ByIdentity')]
-    [ValidateNotNullOrEmpty()]
     [string]$Identity,
 
     [Parameter(Mandatory)]
