@@ -92,14 +92,13 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'ByOU')]
     [string]$SourceOU,
 
-    # No validation attribute here: it would stay on the unbound (empty) $Identity in ByOU mode
-    # and break Import-PSSession, whose Exchange proxies use a parameter named Identity.
-    # Mandatory already rejects an empty string.
+    # NOTE: no [Validate*] attributes on any parameter. A validator stays attached to the
+    # script-scope variable, and Import-PSSession fails on variables whose (unbound, empty)
+    # value no longer passes it. Values are validated in pre-flight instead.
     [Parameter(Mandatory, ParameterSetName = 'ByIdentity')]
     [string]$Identity,
 
     [Parameter(Mandatory)]
-    [ValidatePattern('^\\\\[^\\]+\\[^\\]+')]
     [string]$ArchivePath,
 
     [Parameter(Mandatory)]
@@ -108,13 +107,10 @@ param(
     [Parameter(Mandatory)]
     [string]$ExchangeServer,
 
-    [ValidatePattern('^\\\\[^\\]+\\[^\\]+')]
     [string]$HomeRoot,
 
-    [ValidatePattern('^\\\\[^\\]+\\[^\\]+')]
     [string]$ProfileRoot,
 
-    [ValidateRange(1, 10080)]
     [int]$MailboxExportTimeoutMinutes = 240,
 
     [switch]$KeepSource,
@@ -357,6 +353,16 @@ function Remove-SourceFolder {
 #endregion
 
 #region Pre-flight
+
+# Parameter validation (kept out of the param block, see the note there)
+foreach ($unc in @(@{ Name = 'ArchivePath'; Value = $ArchivePath }, @{ Name = 'HomeRoot'; Value = $HomeRoot }, @{ Name = 'ProfileRoot'; Value = $ProfileRoot })) {
+    if ($unc.Value -and $unc.Value -notmatch '^\\\\[^\\]+\\[^\\]+') {
+        throw "-$($unc.Name) must be a UNC path like \\server\share, got '$($unc.Value)'"
+    }
+}
+if ($MailboxExportTimeoutMinutes -lt 1 -or $MailboxExportTimeoutMinutes -gt 10080) {
+    throw "-MailboxExportTimeoutMinutes must be between 1 and 10080, got $MailboxExportTimeoutMinutes"
+}
 
 $ArchivePath = $ArchivePath.TrimEnd('\')
 if (-not $LogPath) { $LogPath = Join-Path $ArchivePath '_logs' }
