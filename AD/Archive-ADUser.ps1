@@ -5,7 +5,7 @@
     Archives all AD users in an OU: AD identity, home folder, roaming profile and Exchange mailbox.
 
 .DESCRIPTION
-    For every user found below -SourceOU the script creates
+    For every user found below -SourceOU (or the single user given with -Identity) the script creates
         <ArchivePath>\<sAMAccountName>_<objectGUID>\
             ADUser.xml        full AD object (Export-Clixml, re-import with Import-Clixml)
             UserInfo.json     GUID, SID, UPN, paths, group memberships
@@ -32,6 +32,12 @@
 
 .PARAMETER SourceOU
     Distinguished name of the OU whose users are archived (searched recursively).
+    Cannot be combined with -Identity.
+
+.PARAMETER Identity
+    A single user to archive instead of a whole OU: sAMAccountName, distinguished name,
+    objectGUID or SID. The user may be in any OU except -ArchivedOU. Cannot be combined
+    with -SourceOU.
 
 .PARAMETER ArchivePath
     UNC root of the archive share, e.g. \\fs01\UserArchive$.
@@ -41,6 +47,15 @@
 
 .PARAMETER ExchangeServer
     FQDN of an Exchange server for the remote PowerShell session.
+
+.PARAMETER HomeRoot
+    UNC root of the home folders, e.g. \\fs01\Home$. Used only for users whose AD object has
+    no homeDirectory: the script then looks for <HomeRoot>\<sAMAccountName>.
+
+.PARAMETER ProfileRoot
+    UNC root of the roaming profiles, e.g. \\fs01\Profiles$. Used only for users whose AD object
+    has no profilePath: the script then looks for <ProfileRoot>\<sAMAccountName> and its
+    .V2 - .V6 variants.
 
 .PARAMETER MailboxExportTimeoutMinutes
     Maximum time to wait for a single mailbox export. Default 240.
@@ -62,11 +77,24 @@
 .EXAMPLE
     .\Archive-ADUser.ps1 -SourceOU 'OU=Leavers,DC=corp,DC=local' -ArchivedOU 'OU=Archived,DC=corp,DC=local' `
         -ArchivePath '\\fs01\UserArchive$' -ExchangeServer 'exch01.corp.local'
+
+.EXAMPLE
+    .\Archive-ADUser.ps1 -SourceOU 'OU=Leavers,DC=corp,DC=local' -ArchivedOU 'OU=Archived,DC=corp,DC=local' `
+        -ArchivePath '\\fs01\UserArchive$' -ExchangeServer 'exch01.corp.local' `
+        -HomeRoot '\\fs01\Home$' -ProfileRoot '\\fs01\Profiles$'
+
+.EXAMPLE
+    .\Archive-ADUser.ps1 -Identity 'jdoe' -ArchivedOU 'OU=Archived,DC=corp,DC=local' `
+        -ArchivePath '\\fs01\UserArchive$' -ExchangeServer 'exch01.corp.local' -DryRun
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'ByOU')]
 param(
-    [Parameter(Mandatory)]
+    [Parameter(Mandatory, ParameterSetName = 'ByOU')]
     [string]$SourceOU,
+
+    [Parameter(Mandatory, ParameterSetName = 'ByIdentity')]
+    [ValidateNotNullOrEmpty()]
+    [string]$Identity,
 
     [Parameter(Mandatory)]
     [ValidatePattern('^\\\\[^\\]+\\[^\\]+')]
@@ -77,6 +105,12 @@ param(
 
     [Parameter(Mandatory)]
     [string]$ExchangeServer,
+
+    [ValidatePattern('^\\\\[^\\]+\\[^\\]+')]
+    [string]$HomeRoot,
+
+    [ValidatePattern('^\\\\[^\\]+\\[^\\]+')]
+    [string]$ProfileRoot,
 
     [ValidateRange(1, 10080)]
     [int]$MailboxExportTimeoutMinutes = 240,
@@ -198,6 +232,15 @@ function Copy-UserFolder {
     return $measure
 }
 
+# Path from the AD attribute, or <Root>\<sam> when the attribute is empty and a root was given.
+function Resolve-SourcePath {
+    param([string]$AdValue, [string]$Root, [string]$Sam)
+    $path = Resolve-UserPath $AdValue $Sam
+    if ($path) { return [pscustomobject]@{ Path = $path; Origin = 'AD' } }
+    if ($Root) { return [pscustomobject]@{ Path = (Join-Path $Root $Sam); Origin = 'Root' } }
+    return [pscustomobject]@{ Path = $null; Origin = 'None' }
+}
+
 function Get-ProfileFolders {
     param([string]$ProfilePath)
     $candidates = @($ProfilePath) + (2..6 | ForEach-Object { "$ProfilePath.V$_" })
@@ -207,7 +250,7 @@ function Get-ProfileFolders {
 }
 
 function Export-UserIdentity {
-    param($User, [string]$Folder)
+    param($User, [string]$Folder, $HomeSource, $ProfileSource)
     $User | Export-Clixml -LiteralPath (Join-Path $Folder 'ADUser.xml')
 
     $info = [ordered]@{
@@ -222,6 +265,10 @@ function Export-UserIdentity {
         HomeDirectory     = $User.HomeDirectory
         HomeDrive         = $User.HomeDrive
         ProfilePath       = $User.ProfilePath
+        ArchivedHomePath      = $HomeSource.Path
+        ArchivedHomeOrigin    = $HomeSource.Origin
+        ArchivedProfilePath   = $ProfileSource.Path
+        ArchivedProfileOrigin = $ProfileSource.Origin
         PrimaryGroupID    = $User.primaryGroupID
         MemberOf          = @($User.MemberOf)
         WhenCreated       = if ($User.whenCreated) { $User.whenCreated.ToString('s') } else { $null }
@@ -321,7 +368,16 @@ New-Item -ItemType Directory -Path $LogPath -Force | Out-Null
 $script:RunLogFile = Join-Path $LogPath "$runName.log"
 
 Write-Log "Run $runName started by $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME"
-Write-Log "SourceOU=$SourceOU ArchivedOU=$ArchivedOU ArchivePath=$ArchivePath Exchange=$ExchangeServer KeepSource=$KeepSource DryRun=$DryRun"
+$scope = if ($PSCmdlet.ParameterSetName -eq 'ByIdentity') { "Identity=$Identity" } else { "SourceOU=$SourceOU" }
+Write-Log "$scope ArchivedOU=$ArchivedOU ArchivePath=$ArchivePath Exchange=$ExchangeServer KeepSource=$KeepSource DryRun=$DryRun"
+
+if ($HomeRoot)    { $HomeRoot    = $HomeRoot.TrimEnd('\') }
+if ($ProfileRoot) { $ProfileRoot = $ProfileRoot.TrimEnd('\') }
+foreach ($root in @(@{ Name = 'HomeRoot'; Path = $HomeRoot }, @{ Name = 'ProfileRoot'; Path = $ProfileRoot })) {
+    if (-not $root.Path) { continue }
+    if (-not (Test-Path -LiteralPath $root.Path -PathType Container)) { throw "$($root.Name) '$($root.Path)' is not reachable" }
+    Write-Log "$($root.Name)=$($root.Path) (fallback for users without the AD attribute)"
+}
 
 if (-not $DryRun) {
     $probe = Join-Path $ArchivePath ".writetest_$stamp"
@@ -329,9 +385,18 @@ if (-not $DryRun) {
     catch { throw "Archive path '$ArchivePath' is not writable: $($_.Exception.Message)" }
 }
 
-$null = Get-ADObject -Identity $SourceOU
 $null = Get-ADObject -Identity $ArchivedOU
-if ($SourceOU -eq $ArchivedOU) { throw 'SourceOU and ArchivedOU must be different' }
+if ($PSCmdlet.ParameterSetName -eq 'ByIdentity') {
+    # Accepts sAMAccountName, DN, objectGUID or SID; throws if the user does not exist.
+    $users = @(Get-ADUser -Identity $Identity -Properties *)
+    if ($users[0].DistinguishedName -like "*,$ArchivedOU") {
+        throw "User '$Identity' is already in '$ArchivedOU' - it has been archived before"
+    }
+}
+else {
+    $null = Get-ADObject -Identity $SourceOU
+    if ($SourceOU -eq $ArchivedOU) { throw 'SourceOU and ArchivedOU must be different' }
+}
 
 $exchangeCommands = 'Get-Mailbox', 'Get-MailboxStatistics', 'Set-Mailbox', 'New-MailboxExportRequest',
                     'Get-MailboxExportRequest', 'Get-MailboxExportRequestStatistics', 'Remove-MailboxExportRequest'
@@ -346,10 +411,15 @@ try {
     }
     Write-Log "Connected to Exchange $ExchangeServer" 'OK'
 
-    $users = @(Get-ADUser -SearchBase $SourceOU -Filter * -Properties * |
-        Where-Object { $_.DistinguishedName -notlike "*,$ArchivedOU" } |
-        Sort-Object SamAccountName)
-    Write-Log "Found $($users.Count) user(s) in $SourceOU"
+    if ($PSCmdlet.ParameterSetName -eq 'ByIdentity') {
+        Write-Log "Processing single user $($users[0].SamAccountName) ($($users[0].DistinguishedName))"
+    }
+    else {
+        $users = @(Get-ADUser -SearchBase $SourceOU -Filter * -Properties * |
+            Where-Object { $_.DistinguishedName -notlike "*,$ArchivedOU" } |
+            Sort-Object SamAccountName)
+        Write-Log "Found $($users.Count) user(s) in $SourceOU"
+    }
 
     #endregion
 
@@ -360,6 +430,8 @@ try {
     foreach ($user in $users) {
         $sam    = $user.SamAccountName
         $folder = Join-Path $ArchivePath ('{0}_{1}' -f $sam, $user.ObjectGUID)
+        $homeInfo    = Resolve-SourcePath -AdValue $user.HomeDirectory -Root $HomeRoot -Sam $sam
+        $profileInfo = Resolve-SourcePath -AdValue $user.ProfilePath -Root $ProfileRoot -Sam $sam
         $r = [ordered]@{
             SamAccountName = $sam
             ObjectGUID     = "$($user.ObjectGUID)"
@@ -368,8 +440,10 @@ try {
             Mailbox        = 'Pending'
             MailboxSize    = ''
             Home           = 'Pending'
+            HomePath       = if ($homeInfo.Path) { "$($homeInfo.Path) ($($homeInfo.Origin))" } else { '' }
             HomeSize       = ''
             Profile        = 'Pending'
+            ProfilePath    = if ($profileInfo.Path) { "$($profileInfo.Path) ($($profileInfo.Origin))" } else { '' }
             ProfileSize    = ''
             Account        = 'Pending'
             Cleanup        = 'Pending'
@@ -392,7 +466,9 @@ try {
 
             # --- 1. AD identity
             $step = 'Identity'
-            Invoke-Step "export AD identity to '$folder'" { Export-UserIdentity -User $user -Folder $folder }
+            Invoke-Step "export AD identity to '$folder'" {
+                Export-UserIdentity -User $user -Folder $folder -HomeSource $homeInfo -ProfileSource $profileInfo
+            }
             $r.Identity = $done
 
             # --- 2. Mailbox
@@ -417,16 +493,22 @@ try {
 
             # --- 3. Home folder
             $step    = 'Home'
-            $homeSrc = Resolve-UserPath $user.HomeDirectory $sam
+            $homeSrc = $homeInfo.Path
             if (-not $homeSrc) {
-                Write-Log 'No home directory configured, skipping'
+                Write-Log 'No home directory in AD and no -HomeRoot given, skipping'
                 $r.Home = 'Skipped'
             }
             elseif ((Get-SourceState $homeSrc) -eq 'Missing') {
-                Write-Log "Home folder '$homeSrc' does not exist, skipping" 'WARN'
+                if ($homeInfo.Origin -eq 'AD') {
+                    Write-Log "Home folder '$homeSrc' from AD does not exist, skipping" 'WARN'
+                }
+                else {
+                    Write-Log "No home directory in AD and no folder '$homeSrc' under -HomeRoot, skipping"
+                }
                 $r.Home = 'Skipped'
             }
             else {
+                if ($homeInfo.Origin -eq 'Root') { Write-Log "No home directory in AD, using '$homeSrc' found under -HomeRoot" }
                 if ($DryRun) {
                     $r.HomeSize = Format-Measure (Measure-Folder $homeSrc)
                     Write-Log "Home folder '$homeSrc': $($r.HomeSize)"
@@ -442,19 +524,23 @@ try {
 
             # --- 4. Roaming profile(s)
             $step       = 'Profile'
-            $profileSrc = Resolve-UserPath $user.ProfilePath $sam
+            $profileSrc = $profileInfo.Path
             if (-not $profileSrc) {
-                Write-Log 'No roaming profile configured, skipping'
+                Write-Log 'No roaming profile in AD and no -ProfileRoot given, skipping'
                 $r.Profile = 'Skipped'
             }
             else {
                 $null = Get-SourceState $profileSrc   # throws if the profile share is unreachable
                 $profiles = @(Get-ProfileFolders $profileSrc)
                 if ($profiles.Count -eq 0) {
-                    Write-Log "No profile folder found for '$profileSrc' (base or .V2-.V6), skipping" 'WARN'
+                    $level = if ($profileInfo.Origin -eq 'AD') { 'WARN' } else { 'INFO' }
+                    Write-Log "No profile folder found for '$profileSrc' ($($profileInfo.Origin), base or .V2-.V6), skipping" $level
                     $r.Profile = 'Skipped'
                 }
                 else {
+                    if ($profileInfo.Origin -eq 'Root') {
+                        Write-Log "No roaming profile in AD, using $($profiles.Count) folder(s) found under -ProfileRoot"
+                    }
                     $sizes = @()
                     foreach ($p in $profiles) {
                         $leaf = Split-Path -Path $p -Leaf
@@ -518,7 +604,7 @@ try {
             $r.Message = $_.Exception.Message
             Write-Log "$sam failed at step ${step}: $($_.Exception.Message)" 'ERROR'
             if ($step -in 'Identity', 'Mailbox', 'Home', 'Profile') {
-                Write-Log 'Account and source data left untouched; user stays in the source OU and is retried next run' 'WARN'
+                Write-Log 'Account and source data left untouched; user is not moved and is retried next run' 'WARN'
             }
             elseif ($step -eq 'Account') {
                 Write-Log 'Account changes incomplete - check the account state manually; source data was not deleted' 'WARN'

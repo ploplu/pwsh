@@ -1,6 +1,6 @@
 # Archive-ADUser
 
-Archives every Active Directory user in an OU to a UNC share: the AD identity, the home folder, the roaming profile and the on-prem Exchange mailbox. Once everything for a user has been archived and verified, the script disables the account, moves it to an "Archived" OU and deletes the source folders.
+Archives every Active Directory user in an OU, or a single user, to a UNC share: the AD identity, the home folder, the roaming profile and the on-prem Exchange mailbox. Once everything for a user has been archived and verified, the script disables the account, moves it to an "Archived" OU and deletes the source folders.
 
 ## Prerequisites
 
@@ -26,16 +26,32 @@ Always start with a dry run:
     -ExchangeServer 'exch01.corp.local' -DryRun
 ```
 
+If some users have no home or profile path in AD, but their folders live on a known share named after the sAMAccountName, add the root folders:
+
+```powershell
+    ... -HomeRoot '\\fs01\Home$' -ProfileRoot '\\fs01\Profiles$'
+```
+
+To archive a single user instead of a whole OU, use `-Identity` in place of `-SourceOU`:
+
+```powershell
+.\Archive-ADUser.ps1 -Identity 'jdoe' -ArchivedOU 'OU=Archived,DC=corp,DC=local' `
+    -ArchivePath '\\fs01\UserArchive$' -ExchangeServer 'exch01.corp.local' -DryRun
+```
+
 Then run it for real by dropping `-DryRun`. Add `-KeepSource` if the source home and profile folders should stay in place.
 
 ### Parameters
 
 | Parameter | Required | Description |
 |---|---|---|
-| `-SourceOU` | yes | DN of the OU to process (searched recursively, excluding `-ArchivedOU`) |
+| `-SourceOU` | one of the two | DN of the OU to process (searched recursively, excluding `-ArchivedOU`) |
+| `-Identity` | one of the two | A single user: sAMAccountName, DN, objectGUID or SID. The user can be in any OU except `-ArchivedOU`. |
 | `-ArchivedOU` | yes | DN the disabled accounts are moved to |
 | `-ArchivePath` | yes | UNC root of the archive share |
 | `-ExchangeServer` | yes | FQDN of an Exchange server |
+| `-HomeRoot` | no | UNC root of the home folders. Used for users with no `homeDirectory` in AD: the script looks for `<HomeRoot>\<sAMAccountName>`. |
+| `-ProfileRoot` | no | UNC root of the roaming profiles. Used for users with no `profilePath` in AD: the script looks for `<ProfileRoot>\<sAMAccountName>` and its `.V2`–`.V6` variants. |
 | `-MailboxExportTimeoutMinutes` | no | Maximum wait per mailbox export (default 240) |
 | `-KeepSource` | no | Don't delete the source folders after archiving |
 | `-DryRun` | no | Read-only run that reports sizes and planned actions |
@@ -70,9 +86,10 @@ Steps 5 and 6 run only if steps 1–4 all succeeded or had nothing to archive.
 
 ## Failure handling
 
-- **Steps 1–4 fail:** the account and source data stay untouched, and the user remains in the source OU, so the next run retries them. Leftover export requests and partial PSTs are cleaned up on that retry.
+- **Steps 1–4 fail:** the account and source data stay untouched, and the user isn't moved, so the next run retries them. Leftover export requests and partial PSTs are cleaned up on that retry.
 - **Step 5 fails:** check the account state by hand. No source data has been deleted.
 - **Step 6 fails:** the account is already archived. Remove the remaining source folders by hand.
-- **Missing source folder:** if a home or profile folder doesn't exist but its share is reachable, that step is skipped with a warning. If the share itself is unreachable, the user fails.
+- **Missing source folder:** if a home or profile folder doesn't exist but its share is reachable, that step is skipped. A missing folder that AD points to gets a warning; a missing folder under `-HomeRoot` or `-ProfileRoot` is only logged. If the share itself is unreachable, the user fails. The root folders are checked during pre-flight.
+- **Path origin:** the summary CSV (`HomePath`, `ProfilePath`) and `UserInfo.json` record which path was archived and whether it came from AD or from a root folder.
 - **Mailbox:** it's hidden from the address lists but stays connected. Disconnecting it is a separate, manual decision.
 - **Exit code:** the script exits with `1` if any user failed, so a scheduled task can detect it.
